@@ -706,6 +706,7 @@ dependencies = [
  "crossbeam-channel",
  "ftzz",
  "io-adapters",
+ "libc",
  "rayon",
  "remove_dir_all",
  "rstest",

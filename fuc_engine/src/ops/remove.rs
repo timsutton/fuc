@@ -499,25 +499,112 @@ mod compat {
 
 #[cfg(all(not(target_os = "linux"), not(target_os = "windows")))]
 mod compat {
-    use std::{borrow::Cow, fmt::Debug, fs, io, path::Path};
+    use std::{
+        borrow::Cow,
+        cell::LazyCell,
+        env,
+        ffi::{CStr, CString, OsStr},
+        io,
+        num::NonZeroUsize,
+        os::{
+            fd::{AsRawFd, BorrowedFd},
+            unix::ffi::{OsStrExt, OsStringExt},
+        },
+        path::{Path, PathBuf},
+        sync::atomic::{AtomicUsize, Ordering},
+        thread,
+    };
 
-    use rayon::prelude::*;
+    use rayon::{ThreadPool, ThreadPoolBuilder, prelude::*};
+    use rustix::{
+        fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags, openat, statat, unlinkat},
+        process::{Resource, getrlimit},
+    };
 
     use crate::{
         Error,
         ops::{IoErr, compat::DirectoryOp},
     };
 
-    struct Impl;
+
+    /// Directories with more files than this have their unlinks split into
+    /// parallel chunks of this size.
+    const FILE_CHUNK_SIZE: usize = 1024;
+
+    /// Paths at least this long can't be opened directly (macOS's `PATH_MAX`
+    /// is 1024, minus room for a `NAME_MAX` child), so their parents must
+    /// keep a descriptor open for relative access regardless of the budget.
+    const MAX_OPENABLE_PATH_LEN: usize = 1024 - 256;
+
+    struct Impl {
+        pool: LazyCell<Option<ThreadPool>>,
+    }
 
     pub fn remove_impl<'a>() -> impl DirectoryOp<Cow<'a, Path>> {
-        Impl
+        Impl {
+            pool: LazyCell::new(build_pool),
+        }
+    }
+
+    fn build_pool() -> Option<ThreadPool> {
+        let threads = env::var("RAYON_NUM_THREADS")
+            .ok()
+            .and_then(|n| n.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or_else(default_threads);
+        ThreadPoolBuilder::new().num_threads(threads).build().ok()
+    }
+
+    /// Deletion is bottlenecked on kernel and file system locks (the
+    /// FSEvents queue, the name cache, APFS metadata), so past a point extra
+    /// threads only add contention and make deletion slower. On Apple
+    /// Silicon, the fastest thread count measured on an Xcode.app tree was
+    /// half the performance cores (5 on a 10P M4 Pro, 6 on a 12P M4 Max);
+    /// using every core was 20-40% slower.
+    fn default_threads() -> usize {
+        let cores = performance_cores().unwrap_or_else(|| {
+            thread::available_parallelism().map_or(1, NonZeroUsize::get)
+        });
+        (cores / 2).clamp(2, 8)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn performance_cores() -> Option<usize> {
+        let mut cores: libc::c_int = 0;
+        let mut len = size_of::<libc::c_int>();
+        let ret = unsafe {
+            libc::sysctlbyname(
+                c"hw.perflevel0.physicalcpu".as_ptr(),
+                (&raw mut cores).cast(),
+                &raw mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        (ret == 0 && cores > 0).then(|| usize::try_from(cores).ok()).flatten()
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn performance_cores() -> Option<usize> {
+        None
     }
 
     impl DirectoryOp<Cow<'_, Path>> for Impl {
         #[cfg_attr(feature = "tracing", tracing::instrument(level = "trace", skip(self)))]
         fn run(&self, dir: Cow<Path>) -> Result<(), Error> {
-            remove_dir_all(&dir).map_io_err(|| format!("Failed to delete directory: {dir:?}"))
+            let name = CString::new(dir.as_os_str().as_bytes()).map_err(|_| Error::BadPath)?;
+            let root = Ancestor {
+                parent: None,
+                name: &name,
+                path_len: name.count_bytes(),
+            };
+            let fd_budget = AtomicUsize::new(fd_budget());
+            let delete = || delete_dir(Some(CWD), &root, &fd_budget);
+            match &*self.pool {
+                Some(pool) => pool.install(delete),
+                // Couldn't spawn our own threads, so fall back to the global pool.
+                None => delete(),
+            }
         }
 
         #[cfg_attr(feature = "tracing", tracing::instrument(level = "trace", skip(self)))]
@@ -526,21 +613,187 @@ mod compat {
         }
     }
 
-    #[cfg_attr(feature = "tracing", tracing::instrument(level = "info"))]
-    fn remove_dir_all<P: AsRef<Path> + Debug>(path: P) -> Result<(), io::Error> {
-        let path = path.as_ref();
-        path.read_dir()?
-            .par_bridge()
-            .try_for_each(|dir_entry| -> io::Result<()> {
-                let dir_entry = dir_entry?;
-                if dir_entry.file_type()?.is_dir() {
-                    remove_dir_all(dir_entry.path())?;
-                } else {
-                    fs::remove_file(dir_entry.path())?;
+    /// The chain of names leading to the directory being deleted, used to
+    /// reconstruct full paths for error messages and fd-budget fallbacks.
+    struct Ancestor<'a> {
+        parent: Option<&'a Ancestor<'a>>,
+        name: &'a CStr,
+        path_len: usize,
+    }
+
+    impl<'a> Ancestor<'a> {
+        fn child(&'a self, name: &'a CStr) -> Self {
+            Self {
+                parent: Some(self),
+                name,
+                path_len: self.path_len + 1 + name.count_bytes(),
+            }
+        }
+
+        fn path(&self) -> PathBuf {
+            let mut names = Vec::new();
+            let mut node = Some(self);
+            while let Some(n) = node {
+                names.push(Path::new(OsStr::from_bytes(n.name.to_bytes())));
+                node = n.parent;
+            }
+            names.into_iter().rev().collect()
+        }
+
+        fn child_path(&self, name: &CStr) -> PathBuf {
+            self.path().join(OsStr::from_bytes(name.to_bytes()))
+        }
+    }
+
+    /// Deletes the directory `node.name` inside `parent`, or the directory at
+    /// `node.path()` if `parent` is `None`.
+    ///
+    /// Operations are relative to open directory descriptors so the kernel
+    /// doesn't re-walk the full path for each one. Keeping a directory's
+    /// descriptor open while its subdirectories are deleted costs one
+    /// descriptor per level though, so that's capped by `fd_budget`: once the
+    /// budget is spent, a directory closes its descriptor before recursing and
+    /// its children are opened by full path instead (each of which may then
+    /// start a new chain of descriptors).
+    #[cfg_attr(feature = "tracing", tracing::instrument(level = "info", skip_all))]
+    fn delete_dir(
+        parent: Option<BorrowedFd<'_>>,
+        node: &Ancestor<'_>,
+        fd_budget: &AtomicUsize,
+    ) -> Result<(), Error> {
+        let full_path;
+        let (at, name) = match parent {
+            Some(parent) => (parent, node.name),
+            None => {
+                full_path = CString::new(node.path().into_os_string().into_vec())
+                    .map_err(|_| Error::BadPath)?;
+                (CWD, full_path.as_c_str())
+            }
+        };
+
+        let fd = openat(
+            at,
+            name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(io::Error::from)
+        .map_io_err(|| format!("Failed to open directory: {:?}", node.path()))?;
+        let mut dir = Dir::new(fd)
+            .map_err(io::Error::from)
+            .map_io_err(|| format!("Failed to open directory: {:?}", node.path()))?;
+        // SAFETY: `dir` owns this descriptor and is only dropped after the last
+        // use of `dir_fd` below.
+        let dir_fd = unsafe {
+            BorrowedFd::borrow_raw(
+                dir.fd()
+                    .map_err(io::Error::from)
+                    .map_io_err(|| format!("Failed to open directory: {:?}", node.path()))?
+                    .as_raw_fd(),
+            )
+        };
+
+        // Read everything up front rather than interleaving unlinks with
+        // readdir, whose behavior under concurrent modification isn't
+        // guaranteed.
+        let mut files = Vec::new();
+        let mut dirs = Vec::new();
+        while let Some(entry) = dir.read() {
+            let entry = entry
+                .map_err(io::Error::from)
+                .map_io_err(|| format!("Failed to read directory: {:?}", node.path()))?;
+            let name = entry.file_name();
+            if name == c"." || name == c".." {
+                continue;
+            }
+            let is_dir = match entry.file_type() {
+                FileType::Directory => true,
+                FileType::Unknown => {
+                    let stat = statat(dir_fd, name, AtFlags::SYMLINK_NOFOLLOW)
+                        .map_err(io::Error::from)
+                        .map_io_err(|| {
+                            format!(
+                                "Failed to read metadata for file: {:?}",
+                                node.child_path(name)
+                            )
+                        })?;
+                    FileType::from_raw_mode(stat.st_mode) == FileType::Directory
                 }
-                Ok(())
-            })?;
-        fs::remove_dir(path)
+                _ => false,
+            };
+            if is_dir {
+                dirs.push(name.to_owned());
+            } else {
+                files.push(name.to_owned());
+            }
+        }
+
+        let unlink = |name: &CString| {
+            unlinkat(dir_fd, name.as_c_str(), AtFlags::empty())
+                .map_err(io::Error::from)
+                .map_io_err(|| format!("Failed to delete file: {:?}", node.child_path(name)))
+        };
+        if files.len() > FILE_CHUNK_SIZE {
+            files
+                .par_chunks(FILE_CHUNK_SIZE)
+                .try_for_each(|chunk| chunk.iter().try_for_each(&unlink))?;
+        } else {
+            files.iter().try_for_each(&unlink)?;
+        }
+
+        if !dirs.is_empty() {
+            let recurse = |parent: Option<BorrowedFd<'_>>| {
+                dirs.par_iter()
+                    .try_for_each(|name| delete_dir(parent, &node.child(name), fd_budget))
+            };
+            let permit = FdPermit::acquire(fd_budget);
+            if permit.is_some() || node.path_len >= MAX_OPENABLE_PATH_LEN {
+                recurse(Some(dir_fd))?;
+                drop(permit);
+            } else {
+                drop(dir);
+                recurse(None)?;
+                return remove_empty_dir(at, name, node);
+            }
+        }
+        drop(dir);
+
+        remove_empty_dir(at, name, node)
+    }
+
+    fn remove_empty_dir(at: BorrowedFd<'_>, name: &CStr, node: &Ancestor<'_>) -> Result<(), Error> {
+        unlinkat(at, name, AtFlags::REMOVEDIR)
+            .map_err(io::Error::from)
+            .map_io_err(|| format!("Failed to delete directory: {:?}", node.path()))
+    }
+
+    /// Permission to keep one directory descriptor open while recursing.
+    struct FdPermit<'a>(&'a AtomicUsize);
+
+    impl<'a> FdPermit<'a> {
+        fn acquire(budget: &'a AtomicUsize) -> Option<Self> {
+            budget
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                .ok()
+                .map(|_| Self(budget))
+        }
+    }
+
+    impl Drop for FdPermit<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// How many directory descriptors we may hold open at once: half the soft
+    /// `RLIMIT_NOFILE`, leaving the rest for transient opens and the rest of
+    /// the process.
+    fn fd_budget() -> usize {
+        const MAX: usize = 4096;
+        getrlimit(Resource::Nofile)
+            .current
+            .map_or(MAX, |n| usize::try_from(n / 2).unwrap_or(MAX))
+            .min(MAX)
     }
 }
 
