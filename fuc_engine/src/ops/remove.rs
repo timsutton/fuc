@@ -581,7 +581,9 @@ mod compat {
                 0,
             )
         };
-        (ret == 0 && cores > 0).then(|| usize::try_from(cores).ok()).flatten()
+        (ret == 0 && len == size_of::<libc::c_int>() && cores > 0)
+            .then(|| usize::try_from(cores).ok())
+            .flatten()
     }
 
     #[cfg(not(target_os = "macos"))]
