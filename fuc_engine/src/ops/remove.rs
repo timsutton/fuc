@@ -526,7 +526,6 @@ mod compat {
         ops::{IoErr, compat::DirectoryOp},
     };
 
-
     /// Directories with more files than this have their unlinks split into
     /// parallel chunks of this size.
     const FILE_CHUNK_SIZE: usize = 1024;
@@ -556,15 +555,14 @@ mod compat {
     }
 
     /// Deletion is bottlenecked on kernel and file system locks (the
-    /// FSEvents queue, the name cache, APFS metadata), so past a point extra
+    /// `FSEvents` queue, the name cache, APFS metadata), so past a point extra
     /// threads only add contention and make deletion slower. On Apple
     /// Silicon, the fastest thread count measured on an Xcode.app tree was
     /// half the performance cores (5 on a 10P M4 Pro, 6 on a 12P M4 Max);
     /// using every core was 20-40% slower.
     fn default_threads() -> usize {
-        let cores = performance_cores().unwrap_or_else(|| {
-            thread::available_parallelism().map_or(1, NonZeroUsize::get)
-        });
+        let cores = performance_cores()
+            .unwrap_or_else(|| thread::available_parallelism().map_or(1, NonZeroUsize::get));
         (cores / 2).clamp(2, 8)
     }
 
@@ -587,7 +585,7 @@ mod compat {
     }
 
     #[cfg(not(target_os = "macos"))]
-    fn performance_cores() -> Option<usize> {
+    const fn performance_cores() -> Option<usize> {
         None
     }
 
@@ -602,11 +600,11 @@ mod compat {
             };
             let fd_budget = AtomicUsize::new(fd_budget());
             let delete = || delete_dir(Some(CWD), &root, &fd_budget);
-            match &*self.pool {
-                Some(pool) => pool.install(delete),
-                // Couldn't spawn our own threads, so fall back to the global pool.
-                None => delete(),
-            }
+            // If we couldn't spawn our own threads, fall back to the global
+            // pool.
+            (*self.pool)
+                .as_ref()
+                .map_or_else(delete, |pool| pool.install(delete))
         }
 
         #[cfg_attr(feature = "tracing", tracing::instrument(level = "trace", skip(self)))]
@@ -618,13 +616,13 @@ mod compat {
     /// The chain of names leading to the directory being deleted, used to
     /// reconstruct full paths for error messages and fd-budget fallbacks.
     struct Ancestor<'a> {
-        parent: Option<&'a Ancestor<'a>>,
+        parent: Option<&'a Self>,
         name: &'a CStr,
         path_len: usize,
     }
 
     impl<'a> Ancestor<'a> {
-        fn child(&'a self, name: &'a CStr) -> Self {
+        const fn child(&'a self, name: &'a CStr) -> Self {
             Self {
                 parent: Some(self),
                 name,
@@ -664,13 +662,12 @@ mod compat {
         fd_budget: &AtomicUsize,
     ) -> Result<(), Error> {
         let full_path;
-        let (at, name) = match parent {
-            Some(parent) => (parent, node.name),
-            None => {
-                full_path = CString::new(node.path().into_os_string().into_vec())
-                    .map_err(|_| Error::BadPath)?;
-                (CWD, full_path.as_c_str())
-            }
+        let (at, name) = if let Some(parent) = parent {
+            (parent, node.name)
+        } else {
+            full_path = CString::new(node.path().into_os_string().into_vec())
+                .map_err(|_| Error::BadPath)?;
+            (CWD, full_path.as_c_str())
         };
 
         let fd = openat(
